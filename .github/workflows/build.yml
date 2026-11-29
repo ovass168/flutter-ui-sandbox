@@ -1,0 +1,552 @@
+name: Build Pipeline
+
+on:
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: 'Target platforms (all or comma-separated: android,ios,windows,macos)'
+        required: true
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - android
+          - ios
+          - windows
+          - macos
+          - android,ios
+          - windows,macos
+      channel:
+        description: 'Build channel'
+        required: true
+        default: 'open'
+        type: choice
+        options:
+          - open
+          - ai
+          - full
+      mode:
+        description: 'Build mode (release = full package, patch = Shorebird hotfix)'
+        required: true
+        default: 'release'
+        type: choice
+        options:
+          - release
+          - patch
+      ref:
+        description: 'Source branch or commit'
+        required: true
+        default: 'main'
+        type: string
+      version_name:
+        description: 'Version name (e.g. 1.0.39, or 1.0.38+4189 in patch mode)'
+        required: false
+        default: ''
+        type: string
+      version_code:
+        description: 'Version build number (e.g. 4190)'
+        required: false
+        default: ''
+        type: string
+      shorebird_release:
+        description: 'Use Shorebird release engine on Android/iOS'
+        required: false
+        default: true
+        type: boolean
+      batch_id:
+        description: 'Control-plane tracking batch ID'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Dispatch Matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - id: plan
+        env:
+          SEL: ${{ inputs.platforms }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          raw = os.environ.get("SEL", "all").strip().lower()
+          mode = os.environ.get("MODE", "release").strip().lower()
+          wanted = {"android", "ios", "windows", "macos"} if raw == "all" else {x.strip() for x in raw.split(",") if x.strip()}
+          if mode == "patch":
+              wanted = wanted & {"android", "ios"}
+          defs = [
+            {"target": "android", "os": "ubuntu-latest"},
+            {"target": "ios",     "os": "macos-15"},
+            {"target": "windows", "os": "windows-latest"},
+            {"target": "macos",   "os": "macos-15"},
+          ]
+          picked = [d for d in defs if d["target"] in wanted]
+          if not picked:
+              raise SystemExit("No valid platform selected")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write("matrix=" + json.dumps({"include": picked}) + "\n")
+          PY
+
+  build:
+    needs: prepare
+    name: Pack (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+
+    steps:
+      - name: '[1/5] Setup Flutter SDK'
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.2'
+          channel: 'stable'
+          cache: false
+
+      - name: '[1b/5] Setup Java 17'
+        if: matrix.target == 'android'
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: '[2/5] Initialize Isolated Workspace'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          CHANNEL: ${{ inputs.channel }}
+          MODE: ${{ inputs.mode }}
+          SRC_REF: ${{ inputs.ref }}
+          VER_NAME: ${{ inputs.version_name }}
+          VER_CODE: ${{ inputs.version_code }}
+          SB_REL: ${{ inputs.shorebird_release }}
+          BATCH_ID_IN: ${{ inputs.batch_id }}
+          SRC_SSH_KEY: ${{ secrets.SRC_SSH_KEY }}
+          SRC_REPO: ${{ secrets.SRC_REPO }}
+          BUILD_CALLBACK_ORIGIN: ${{ secrets.BUILD_CALLBACK_ORIGIN }}
+          BUILD_CALLBACK_TOKEN: ${{ secrets.BUILD_CALLBACK_TOKEN }}
+        run: |
+          set -euo pipefail
+          PY_BIN="$(command -v python3 || command -v python)"
+          BATCH="${BATCH_ID_IN:-run${GITHUB_RUN_ID}}"
+          BUILD_ID="gh_${BATCH}_${TARGET}"
+          WORK="$RUNNER_TEMP/ws_${RANDOM}_${RANDOM}"
+          OUT_DIR="$RUNNER_TEMP/out_${RANDOM}_${RANDOM}"
+          LOG="$RUNNER_TEMP/build_${RANDOM}.log"
+          KEY="$RUNNER_TEMP/k_${RANDOM}"
+          HELPER="$RUNNER_TEMP/ci_helper.py"
+
+          mkdir -p "$OUT_DIR"
+          : > "$LOG"
+
+          {
+            echo "PY_BIN=$PY_BIN"
+            echo "BATCH_ID=$BATCH"
+            echo "BUILD_ID=$BUILD_ID"
+            echo "PRIVATE_WORK=$WORK"
+            echo "OUT_DIR=$OUT_DIR"
+            echo "PRIVATE_LOG=$LOG"
+            echo "PRIVATE_KEY=$KEY"
+            echo "CI_HELPER=$HELPER"
+          } >> "$GITHUB_ENV"
+
+          cat <<'PY' > "$HELPER"
+          import hashlib, json, os, sys, time, urllib.request, uuid
+
+          ORIGIN = os.environ.get("BUILD_CALLBACK_ORIGIN", "").rstrip("/")
+          TOKEN = os.environ.get("BUILD_CALLBACK_TOKEN", "").strip()
+
+          def post_json(path, payload):
+              if not ORIGIN or not TOKEN:
+                  return
+              data = json.dumps(payload).encode("utf-8")
+              for _ in range(3):
+                  try:
+                      req = urllib.request.Request(
+                          f"{ORIGIN}{path}",
+                          data=data,
+                          headers={
+                              "Content-Type": "application/json",
+                              "X-Build-Callback-Token": TOKEN,
+                              "User-Agent": "gh-ci-bridge/1.0",
+                          },
+                          method="POST",
+                      )
+                      with urllib.request.urlopen(req, timeout=20) as r:
+                          r.read()
+                      return
+                  except Exception:
+                      time.sleep(2)
+
+          def upload_chunked(file_path, kind):
+              if not ORIGIN or not TOKEN or not os.path.isfile(file_path):
+                  return False
+              build_id = os.environ["BUILD_ID"]
+              fname = os.path.basename(file_path)
+              total_size = os.path.getsize(file_path)
+              if total_size <= 0:
+                  return False
+              chunk_size = 8 * 1024 * 1024
+              total_chunks = (total_size + chunk_size - 1) // chunk_size
+              h = hashlib.sha256()
+              with open(file_path, "rb") as f:
+                  idx = 0
+                  while True:
+                      buf = f.read(chunk_size)
+                      if not buf:
+                          break
+                      h.update(buf)
+                      boundary = f"----CiBound{uuid.uuid4().hex}"
+                      head = (
+                          f"--{boundary}\r\n"
+                          f'Content-Disposition: form-data; name="buildId"\r\n\r\n{build_id}\r\n'
+                          f"--{boundary}\r\n"
+                          f'Content-Disposition: form-data; name="fileName"\r\n\r\n{fname}\r\n'
+                          f"--{boundary}\r\n"
+                          f'Content-Disposition: form-data; name="kind"\r\n\r\n{kind}\r\n'
+                          f"--{boundary}\r\n"
+                          f'Content-Disposition: form-data; name="index"\r\n\r\n{idx}\r\n'
+                          f"--{boundary}\r\n"
+                          f'Content-Disposition: form-data; name="total"\r\n\r\n{total_chunks}\r\n'
+                          f"--{boundary}\r\n"
+                          f'Content-Disposition: form-data; name="chunk"; filename="part.bin"\r\n'
+                          f"Content-Type: application/octet-stream\r\n\r\n"
+                      ).encode("utf-8")
+                      tail = f"\r\n--{boundary}--\r\n".encode("utf-8")
+                      body = head + buf + tail
+                      ok = False
+                      for attempt in range(4):
+                          try:
+                              req = urllib.request.Request(
+                                  f"{ORIGIN}/api/ci-gateway/chunk",
+                                  data=body,
+                                  headers={
+                                      "Content-Type": f"multipart/form-data; boundary={boundary}",
+                                      "X-Build-Callback-Token": TOKEN,
+                                      "User-Agent": "gh-ci-bridge/1.0",
+                                  },
+                                  method="POST",
+                              )
+                              with urllib.request.urlopen(req, timeout=90) as r:
+                                  r.read()
+                              ok = True
+                              break
+                          except Exception:
+                              time.sleep(3 * (attempt + 1))
+                      if not ok:
+                          return False
+                      idx += 1
+              post_json("/api/ci-gateway/complete", {
+                  "buildId": build_id,
+                  "fileName": fname,
+                  "kind": kind,
+                  "totalChunks": total_chunks,
+                  "size": total_size,
+                  "sha256": h.hexdigest(),
+              })
+              return True
+
+          cmd = sys.argv[1]
+          if cmd == "status":
+              post_json("/api/ci-gateway/status", {
+                  "buildId": os.environ["BUILD_ID"],
+                  "batchId": os.environ["BATCH_ID"],
+                  "runId": os.environ.get("GITHUB_RUN_ID", ""),
+                  "platform": os.environ["TARGET"],
+                  "channel": os.environ["CHANNEL"],
+                  "mode": os.environ["MODE"],
+                  "branch": os.environ["SRC_REF"],
+                  "versionName": os.environ.get("VER_NAME", ""),
+                  "versionCode": os.environ.get("VER_CODE", ""),
+                  "shorebirdRelease": os.environ.get("SB_REL", "true") == "true",
+                  "status": sys.argv[2],
+                  "step": sys.argv[3],
+                  "progressPercent": int(sys.argv[4]),
+                  "message": sys.argv[5] if len(sys.argv) > 5 else "",
+              })
+          elif cmd == "upload":
+              ok = upload_chunked(sys.argv[2], sys.argv[3])
+              if not ok:
+                  sys.exit(2)
+          PY
+
+          "$PY_BIN" "$HELPER" status building "拉取加密源码仓库" 18 ""
+
+          umask 077
+          printf '%s\n' "$SRC_SSH_KEY" | tr -d '\r' > "$KEY"
+          mkdir -p "$HOME/.ssh"
+          ssh-keyscan -t ed25519,rsa github.com >> "$HOME/.ssh/known_hosts" 2>/dev/null
+
+          echo "[2/5] Cloning workspace..."
+          if ! GIT_SSH_COMMAND="ssh -i \"$KEY\" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" \
+            git clone --depth 1 --branch "$SRC_REF" --quiet "$SRC_REPO" "$WORK" >>"$LOG" 2>&1; then
+            rm -f "$KEY"
+            "$PY_BIN" "$HELPER" status failed "拉取源码失败" 18 "Private clone failed"
+            exit 1
+          fi
+          rm -f "$KEY"
+
+      - name: '[3/5] Silent Build & Obfuscate'
+        id: compile
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          CHANNEL: ${{ inputs.channel }}
+          CM_CHANNEL: ${{ inputs.channel }}
+          MODE: ${{ inputs.mode }}
+          SRC_REF: ${{ inputs.ref }}
+          VER_NAME: ${{ inputs.version_name }}
+          VER_CODE: ${{ inputs.version_code }}
+          CM_VERSION_NAME: ${{ inputs.version_name }}
+          CM_VERSION_CODE: ${{ inputs.version_code }}
+          SB_REL: ${{ inputs.shorebird_release }}
+          ZFP_AES_KEY_HEX: ${{ secrets.ZFP_AES_KEY_HEX }}
+          ZFP_RULE_KEY_HEX: ${{ secrets.ZFP_RULE_KEY_HEX }}
+          SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
+          SHOREBIRD_BASE_URL: ${{ secrets.SHOREBIRD_BASE_URL }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_SIGNING_CERT_SHA256: ${{ secrets.ANDROID_SIGNING_CERT_SHA256 }}
+          BUILD_CALLBACK_ORIGIN: ${{ secrets.BUILD_CALLBACK_ORIGIN }}
+          BUILD_CALLBACK_TOKEN: ${{ secrets.BUILD_CALLBACK_TOKEN }}
+        run: |
+          set -uo pipefail
+          cd "$PRIVATE_WORK"
+
+          install_shorebird_unix() {
+            curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/shorebirdtech/install/main/install.sh | bash
+            export PATH="$HOME/.shorebird/bin:$PATH"
+          }
+
+          "$PY_BIN" "$CI_HELPER" status building "解析依赖与注入品牌配置" 35 ""
+          echo "[3/5] Compiling target=$TARGET mode=$MODE channel=$CM_CHANNEL ..."
+
+          set +e
+          (
+            set -euo pipefail
+            if [ "$TARGET" = "macos" ]; then
+              flutter config --enable-macos-desktop
+              flutter config --no-enable-swift-package-manager
+            fi
+            flutter pub get
+
+            if [ "$MODE" = "patch" ]; then
+              if [ -z "${SHOREBIRD_TOKEN:-}" ]; then
+                echo "Missing SHOREBIRD_TOKEN for patch mode" >&2
+                exit 1
+              fi
+              install_shorebird_unix
+              rel="${VER_NAME}"
+              if [[ "$rel" != *"+"* ]] && [ -n "${VER_CODE:-}" ]; then
+                rel="${VER_NAME}+${VER_CODE}"
+              fi
+              export SB_RELEASE_VERSION="$rel"
+              export SB_TRACK="stable"
+              name_part="${rel%%+*}"
+              code_part="${rel#*+}"
+              dart run tool/apply_brand.dart --channel="$CM_CHANNEL" --version-name="$name_part" --version-code="$code_part"
+              bash tool/inject_shorebird_base_url.sh
+              "$PY_BIN" "$CI_HELPER" status building "编译并上传 Shorebird 热更补丁" 68 ""
+              if [ "$TARGET" = "ios" ]; then
+                if [ -f tool/fetch_libxray_apple.sh ]; then
+                  bash tool/fetch_libxray_apple.sh
+                fi
+                bash tool/ios_shorebird_patch.sh
+              elif [ "$TARGET" = "android" ]; then
+                export GITHUB_OUTPUT="/dev/null"
+                export GITHUB_STEP_SUMMARY="/dev/null"
+                bash .github/scripts/setup-signing.sh
+                if grep -qE '^[[:space:]]*rive:' pubspec.yaml; then
+                  dart run rive_native:setup --platform android
+                fi
+                export SHOREBIRD_HOSTED_URL="https://api.shorebird.dev"
+                mkdir -p build/symbols
+                shorebird patch android --release-version="$SB_RELEASE_VERSION" --track=stable --obfuscate --split-debug-info=build/symbols --allow-asset-diffs
+              fi
+            else
+              "$PY_BIN" "$CI_HELPER" status building "执行混淆编译与打包 ($TARGET)" 58 ""
+              case "$TARGET" in
+                android)
+                  if [ "$SB_REL" = "true" ] && [ -n "${SHOREBIRD_TOKEN:-}" ]; then
+                    install_shorebird_unix
+                    bash tool/inject_shorebird_base_url.sh
+                    bash tool/cm_pack_android.sh
+                    cp out/*.apk "$OUT_DIR/"
+                  else
+                    brand_args=(--channel="$CM_CHANNEL")
+                    [ -n "$CM_VERSION_NAME" ] && brand_args+=(--version-name="$CM_VERSION_NAME")
+                    [ -n "$CM_VERSION_CODE" ] && brand_args+=(--version-code="$CM_VERSION_CODE")
+                    dart run tool/apply_brand.dart "${brand_args[@]}"
+                    export GITHUB_OUTPUT="/dev/null"
+                    export GITHUB_STEP_SUMMARY="/dev/null"
+                    bash .github/scripts/setup-signing.sh
+                    dart run rive_native:setup --platform android
+                    mkdir -p build/symbols
+                    flutter build apk --release --target-platform android-arm,android-arm64 --obfuscate --split-debug-info=build/symbols
+                    ver=$(sed -n 's/^[[:space:]]*version:[[:space:]]*//p' pubspec.yaml | head -n 1 | tr -d '\r')
+                    cp build/app/outputs/flutter-apk/app-release.apk "$OUT_DIR/zhenshoufu-pro-${ver//+/_}-${CM_CHANNEL}-universal.apk"
+                  fi
+                  ;;
+                ios)
+                  if [ -f tool/fetch_libxray_apple.sh ]; then
+                    bash tool/fetch_libxray_apple.sh
+                  fi
+                  brand_args=(--channel="$CM_CHANNEL")
+                  [ -n "$CM_VERSION_NAME" ] && brand_args+=(--version-name="$CM_VERSION_NAME")
+                  [ -n "$CM_VERSION_CODE" ] && brand_args+=(--version-code="$CM_VERSION_CODE")
+                  dart run tool/apply_brand.dart "${brand_args[@]}"
+                  if [ "$SB_REL" = "true" ] && [ -n "${SHOREBIRD_TOKEN:-}" ]; then
+                    install_shorebird_unix
+                    bash tool/inject_shorebird_base_url.sh
+                    bash tool/ios_shorebird_release_unsigned.sh
+                    suffix="ios-shorebird-unsigned.ipa"
+                  else
+                    if grep -qE '^[[:space:]]*rive:' pubspec.yaml; then
+                      dart run rive_native:setup --platform ios
+                    fi
+                    bash tool/ios_build_unsigned.sh --obfuscate --split-debug-info=build/symbols
+                    suffix="ios-unsigned.ipa"
+                  fi
+                  app="build/ios/iphoneos/Runner.app"
+                  if [ ! -d "$app" ]; then
+                    app="$(find build/ios -name 'Runner.app' -type d | head -n 1)"
+                  fi
+                  ver=$(sed -n 's/^[[:space:]]*version:[[:space:]]*//p' pubspec.yaml | head -n 1 | tr -d '\r')
+                  rm -rf payload
+                  mkdir -p payload/Payload
+                  ditto "$app" payload/Payload/Runner.app
+                  (cd payload && zip -qry "$OUT_DIR/zhenshoufu-pro-${ver//+/_}-${CM_CHANNEL}-${suffix}" Payload)
+                  ;;
+                windows)
+                  pwsh -NoProfile -ExecutionPolicy Bypass -File tool/cm_pack_windows.ps1
+                  cp out/*.zip "$OUT_DIR/"
+                  ;;
+                macos)
+                  brand_args=(--channel="$CM_CHANNEL")
+                  [ -n "$CM_VERSION_NAME" ] && brand_args+=(--version-name="$CM_VERSION_NAME")
+                  [ -n "$CM_VERSION_CODE" ] && brand_args+=(--version-code="$CM_VERSION_CODE")
+                  dart run tool/apply_brand.dart "${brand_args[@]}"
+                  if grep -qE '^[[:space:]]*rive:' pubspec.yaml; then
+                    dart run rive_native:setup --platform macos
+                  fi
+                  bash tool/pack_macos_open.sh
+                  ver=$(sed -n 's/^[[:space:]]*version:[[:space:]]*//p' pubspec.yaml | head -n 1 | tr -d '\r')
+                  ver_safe="${ver//+/_}"
+                  shopt -s nullglob
+                  for f in out/*.pkg; do
+                    base="$(basename "$f")"
+                    if [[ "$base" != *"-${CM_CHANNEL}-"* ]]; then
+                      cp "$f" "$OUT_DIR/zhenshoufu-pro-${ver_safe}-${CM_CHANNEL}-macos-universal.pkg"
+                    else
+                      cp "$f" "$OUT_DIR/"
+                    fi
+                  done
+                  ;;
+              esac
+              if [ -d build/symbols ]; then
+                tar -czf "$OUT_DIR/symbols-${TARGET}.tar.gz" -C build symbols
+              fi
+            fi
+          ) >>"$PRIVATE_LOG" 2>&1
+          rc=$?
+          set -e
+
+          if [ "$rc" -eq 0 ]; then
+            echo "status=success" >> "$GITHUB_OUTPUT"
+            echo "[3/5] Build succeeded."
+          else
+            echo "status=failed" >> "$GITHUB_OUTPUT"
+            echo "[3/5] Build exited with status $rc (diagnostic uploaded privately)."
+            exit 1
+          fi
+
+      - name: '[4/5] Private Encrypted Upload'
+        if: always()
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          CHANNEL: ${{ inputs.channel }}
+          MODE: ${{ inputs.mode }}
+          SRC_REF: ${{ inputs.ref }}
+          VER_NAME: ${{ inputs.version_name }}
+          VER_CODE: ${{ inputs.version_code }}
+          SB_REL: ${{ inputs.shorebird_release }}
+          COMPILE_STATUS: ${{ steps.compile.outputs.status }}
+          BUILD_CALLBACK_ORIGIN: ${{ secrets.BUILD_CALLBACK_ORIGIN }}
+          BUILD_CALLBACK_TOKEN: ${{ secrets.BUILD_CALLBACK_TOKEN }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: |
+          set -uo pipefail
+          if [ -z "${PY_BIN:-}" ] || [ -z "${CI_HELPER:-}" ] || [ ! -f "${CI_HELPER:-}" ]; then
+            exit 0
+          fi
+
+          if [ -f "${PRIVATE_LOG:-}" ]; then
+            "$PY_BIN" "$CI_HELPER" upload "$PRIVATE_LOG" "log" || true
+          fi
+
+          MAIN_FILE=""
+          if [ "${COMPILE_STATUS:-}" = "success" ]; then
+            "$PY_BIN" "$CI_HELPER" status building "私有加密回传构建产物" 88 ""
+            if [ -d "${OUT_DIR:-}" ]; then
+              for f in "$OUT_DIR"/*; do
+                [ -f "$f" ] || continue
+                bn="$(basename "$f")"
+                case "$bn" in
+                  *.apk) "$PY_BIN" "$CI_HELPER" upload "$f" "apk" && MAIN_FILE="$bn" ;;
+                  *.ipa) "$PY_BIN" "$CI_HELPER" upload "$f" "ipa" && MAIN_FILE="$bn" ;;
+                  *.zip) "$PY_BIN" "$CI_HELPER" upload "$f" "winzip" && MAIN_FILE="$bn" ;;
+                  *.pkg) "$PY_BIN" "$CI_HELPER" upload "$f" "pkg" && MAIN_FILE="$bn" ;;
+                  *.tar.gz) "$PY_BIN" "$CI_HELPER" upload "$f" "symbols" || true ;;
+                esac
+              done
+            fi
+
+            if [ -n "${R2_ENDPOINT:-}" ] && [ -n "${R2_BUCKET:-}" ] && [ -n "${AWS_ACCESS_KEY_ID:-}" ] && [ -d "${OUT_DIR:-}" ]; then
+              STAMP="$(date -u +%Y%m%d-%H%M%S)-${GITHUB_RUN_ID}"
+              for f in "$OUT_DIR"/*; do
+                [ -f "$f" ] || continue
+                aws s3 cp "$f" "s3://${R2_BUCKET}/ci-builds/${STAMP}/${TARGET}/$(basename "$f")" \
+                  --endpoint-url "$R2_ENDPOINT" --only-show-errors >/dev/null 2>&1 || true
+              done
+            fi
+
+            "$PY_BIN" "$CI_HELPER" status finished "构建与产物回传完成" 100 "$MAIN_FILE"
+            if [ -n "${TG_BOT_TOKEN:-}" ] && [ -n "${TG_CHAT_ID:-}" ]; then
+              curl -fsS -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
+                -d "chat_id=${TG_CHAT_ID}" \
+                -d "text=✅ [GitHub CI] ${TARGET} (${CHANNEL}) 构建完成并已回传主站后台: ${MAIN_FILE}" >/dev/null 2>&1 || true
+            fi
+          else
+            "$PY_BIN" "$CI_HELPER" status failed "编译失败（请在后台点击错误日志查看私有诊断）" 100 "Build failed"
+            if [ -n "${TG_BOT_TOKEN:-}" ] && [ -n "${TG_CHAT_ID:-}" ]; then
+              curl -fsS -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
+                -d "chat_id=${TG_CHAT_ID}" \
+                -d "text=❌ [GitHub CI] ${TARGET} (${CHANNEL}) 构建失败，私有日志已回传主站后台" >/dev/null 2>&1 || true
+            fi
+          fi
+          echo "[4/5] Delivery completed."
+
+      - name: '[5/5] Shred Temporary Workspace'
+        if: always()
+        shell: bash
+        run: |
+          rm -rf "${PRIVATE_WORK:-}" "${OUT_DIR:-}" "${PRIVATE_LOG:-}" "${PRIVATE_KEY:-}" "${CI_HELPER:-}" 2>/dev/null || true
+          rm -rf "$HOME/.shorebird" "$HOME/.ssh/known_hosts" 2>/dev/null || true
+          echo "[5/5] Workspace shredded."
