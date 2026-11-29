@@ -127,8 +127,8 @@ jobs:
         run: |
           set -euo pipefail
           PY_BIN="$(command -v python3 || command -v python)"
-          BATCH="${BATCH_ID_IN:-run${GITHUB_RUN_ID}}"
-          BUILD_ID="gh_${BATCH}_${TARGET}"
+          export BATCH_ID="${BATCH_ID_IN:-run${GITHUB_RUN_ID}}"
+          export BUILD_ID="gh_${BATCH_ID}_${TARGET}"
           WORK="$RUNNER_TEMP/ws_${RANDOM}_${RANDOM}"
           OUT_DIR="$RUNNER_TEMP/out_${RANDOM}_${RANDOM}"
           LOG="$RUNNER_TEMP/build_${RANDOM}.log"
@@ -140,7 +140,7 @@ jobs:
 
           {
             echo "PY_BIN=$PY_BIN"
-            echo "BATCH_ID=$BATCH"
+            echo "BATCH_ID=$BATCH_ID"
             echo "BUILD_ID=$BUILD_ID"
             echo "PRIVATE_WORK=$WORK"
             echo "OUT_DIR=$OUT_DIR"
@@ -469,9 +469,9 @@ jobs:
                     bash .github/scripts/setup-signing.sh
                     dart run rive_native:setup --platform android
                     mkdir -p build/symbols
-                    flutter build apk --release --target-platform android-arm,android-arm64 --obfuscate --split-debug-info=build/symbols
+                    flutter build apk --release --target-platform android-arm64 --obfuscate --split-debug-info=build/symbols
                     ver=$(sed -n 's/^[[:space:]]*version:[[:space:]]*//p' pubspec.yaml | head -n 1 | tr -d '\r')
-                    cp build/app/outputs/flutter-apk/app-release.apk "$OUT_DIR/zhenshoufu-pro-${ver//+/_}-${CM_CHANNEL}-universal.apk"
+                    cp build/app/outputs/flutter-apk/app-release.apk "$OUT_DIR/zhenshoufu-pro-${ver//+/_}-${CM_CHANNEL}-arm64-v8a.apk"
                   fi
                   ;;
                 ios)
