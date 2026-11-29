@@ -62,10 +62,15 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: pack-${{ inputs.mode }}-${{ inputs.channel }}
+  cancel-in-progress: false
+
 jobs:
   prepare:
     name: Dispatch Matrix
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
@@ -98,27 +103,13 @@ jobs:
     needs: prepare
     name: Pack (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 75
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
 
     steps:
-      - name: '[1/5] Setup Flutter SDK'
-        uses: subosito/flutter-action@v2
-        with:
-          flutter-version: '3.47.2'
-          channel: 'stable'
-          cache: false
-
-      - name: '[1b/5] Setup Java 17'
-        if: matrix.target == 'android'
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '17'
-
-      - name: '[2/5] Initialize Isolated Workspace'
+      - name: '[1/5] Initialize Isolated Workspace'
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
@@ -276,23 +267,106 @@ jobs:
               ok = upload_chunked(sys.argv[2], sys.argv[3])
               if not ok:
                   sys.exit(2)
+          elif cmd == "hashes":
+              root = sys.argv[2]
+              def digest_files(rel_list):
+                  h = hashlib.sha256()
+                  for rel in rel_list:
+                      p = os.path.join(root, rel)
+                      if os.path.isfile(p):
+                          with open(p, "rb") as fp:
+                              h.update(fp.read())
+                  return h.hexdigest()[:12]
+              pub_h = digest_files(["pubspec.lock", "pubspec.yaml"])
+              gradle_h = digest_files([
+                  "android/build.gradle",
+                  "android/build.gradle.kts",
+                  "android/app/build.gradle",
+                  "android/app/build.gradle.kts",
+                  "android/gradle/wrapper/gradle-wrapper.properties",
+              ])
+              pod_h = digest_files([
+                  "ios/Podfile.lock",
+                  "ios/Podfile",
+                  "macos/Podfile.lock",
+                  "macos/Podfile",
+              ])
+              with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as ge:
+                  ge.write(f"PUB_HASH={pub_h}\n")
+                  ge.write(f"GRADLE_HASH={gradle_h}\n")
+                  ge.write(f"POD_HASH={pod_h}\n")
           PY
 
-          "$PY_BIN" "$HELPER" status building "拉取加密源码仓库" 18 ""
+          "$PY_BIN" "$HELPER" status building "拉取加密源码仓库" 14 ""
 
           umask 077
           printf '%s\n' "$SRC_SSH_KEY" | tr -d '\r' > "$KEY"
           mkdir -p "$HOME/.ssh"
           ssh-keyscan -t ed25519,rsa github.com >> "$HOME/.ssh/known_hosts" 2>/dev/null
 
-          echo "[2/5] Cloning workspace..."
+          echo "[1/5] Cloning workspace..."
           if ! GIT_SSH_COMMAND="ssh -i \"$KEY\" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" \
             git clone --depth 1 --branch "$SRC_REF" --quiet "$SRC_REPO" "$WORK" >>"$LOG" 2>&1; then
             rm -f "$KEY"
-            "$PY_BIN" "$HELPER" status failed "拉取源码失败" 18 "Private clone failed"
+            "$PY_BIN" "$HELPER" status failed "拉取源码失败" 14 "Private clone failed"
             exit 1
           fi
           rm -f "$KEY"
+          "$PY_BIN" "$HELPER" hashes "$WORK"
+
+      - name: '[2a/5] Setup Cached Flutter SDK'
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.2'
+          channel: 'stable'
+          cache: true
+
+      - name: '[2b/5] Setup Java 17'
+        if: matrix.target == 'android'
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: '[2c/5] Restore Pub Hosted Cache'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.pub-cache/hosted
+            ~/AppData/Local/Pub/Cache/hosted
+          key: ${{ runner.os }}-pub-hosted-v1-${{ env.PUB_HASH }}
+          restore-keys: |
+            ${{ runner.os }}-pub-hosted-v1-
+
+      - name: '[2d/5] Restore Shorebird Engine Cache'
+        if: matrix.target == 'android' || matrix.target == 'ios'
+        uses: actions/cache@v4
+        with:
+          path: ~/.shorebird/bin
+          key: ${{ runner.os }}-shorebird-3.47.2-v1
+          restore-keys: |
+            ${{ runner.os }}-shorebird-3.47.2-
+
+      - name: '[2e/5] Restore Gradle Dependencies Cache'
+        if: matrix.target == 'android'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/caches/jars-*
+            ~/.gradle/wrapper
+          key: Linux-gradle-deps-v1-${{ env.GRADLE_HASH }}
+          restore-keys: |
+            Linux-gradle-deps-v1-
+
+      - name: '[2f/5] Restore CocoaPods Cache'
+        if: matrix.target == 'ios' || matrix.target == 'macos'
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/CocoaPods
+          key: macOS-cocoapods-v1-${{ env.POD_HASH }}
+          restore-keys: |
+            macOS-cocoapods-v1-
 
       - name: '[3/5] Silent Build & Obfuscate'
         id: compile
@@ -324,11 +398,14 @@ jobs:
           cd "$PRIVATE_WORK"
 
           install_shorebird_unix() {
-            curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/shorebirdtech/install/main/install.sh | bash
+            if [ ! -x "$HOME/.shorebird/bin/shorebird" ]; then
+              curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/shorebirdtech/install/main/install.sh | bash
+            fi
             export PATH="$HOME/.shorebird/bin:$PATH"
+            shorebird --version || true
           }
 
-          "$PY_BIN" "$CI_HELPER" status building "解析依赖与注入品牌配置" 35 ""
+          "$PY_BIN" "$CI_HELPER" status building "命中环境缓存并注入品牌配置" 36 ""
           echo "[3/5] Compiling target=$TARGET mode=$MODE channel=$CM_CHANNEL ..."
 
           set +e
@@ -356,7 +433,7 @@ jobs:
               code_part="${rel#*+}"
               dart run tool/apply_brand.dart --channel="$CM_CHANNEL" --version-name="$name_part" --version-code="$code_part"
               bash tool/inject_shorebird_base_url.sh
-              "$PY_BIN" "$CI_HELPER" status building "编译并上传 Shorebird 热更补丁" 68 ""
+              "$PY_BIN" "$CI_HELPER" status building "极速编译并上传 Shorebird 热更补丁" 68 ""
               if [ "$TARGET" = "ios" ]; then
                 if [ -f tool/fetch_libxray_apple.sh ]; then
                   bash tool/fetch_libxray_apple.sh
@@ -548,5 +625,5 @@ jobs:
         shell: bash
         run: |
           rm -rf "${PRIVATE_WORK:-}" "${OUT_DIR:-}" "${PRIVATE_LOG:-}" "${PRIVATE_KEY:-}" "${CI_HELPER:-}" 2>/dev/null || true
-          rm -rf "$HOME/.shorebird" "$HOME/.ssh/known_hosts" 2>/dev/null || true
-          echo "[5/5] Workspace shredded."
+          rm -rf "$HOME/.shorebird/logs" "$HOME/.shorebird/credentials.json" "$HOME/Library/Application Support/shorebird" "$HOME/.ssh/known_hosts" 2>/dev/null || true
+          echo "[5/5] Workspace shredded (public SDK & package caches preserved)."
