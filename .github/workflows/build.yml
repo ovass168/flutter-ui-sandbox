@@ -62,6 +62,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # 优先级高于 shorebird.yaml 的 base_url：CLI 直连官方上传补丁，包内用户走代理拉补丁
+  SHOREBIRD_HOSTED_URL: https://api.shorebird.dev
+
 concurrency:
   group: pack-${{ inputs.mode }}-${{ inputs.channel }}
   cancel-in-progress: false
